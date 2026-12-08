@@ -196,6 +196,7 @@ class Shifts(commands.Cog):
             return await interaction.response.send_message(f"❌ {target.mention} does not have an active shift.", ephemeral=True)
 
         reason = "Manual `/shift_end`" if target.id == interaction.user.id else f"Force-ended by {interaction.user.display_name}"
+Use code with caution.
 summary_embed = await self.end_user_shift(shift, reason)
 await interaction.response.send_message(embed=summary_embed)
 @app_commands.command(name="shift_leaderboard", description="View top staff members by active shift time")
