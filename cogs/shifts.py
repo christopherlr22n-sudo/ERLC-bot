@@ -7,6 +7,13 @@ from utils.db import supabase, get_guild_config
 
 ERLC_BASE = "https://policeroleplay.community"
 
+def format_duration(total_seconds: int) -> str:
+    hours = total_seconds // 3600
+    minutes = (total_seconds % 3600) // 60
+    if hours > 0:
+        return f"{hours}h {minutes}m"
+    return f"{minutes}m"
+
 class Shifts(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
@@ -18,8 +25,7 @@ class Shifts(commands.Cog):
     async def end_user_shift(self, shift_row: dict, reason: str):
         now = datetime.now(timezone.utc)
         start = datetime.fromisoformat(shift_row["start_time"].replace("Z", "+00:00"))
-        duration = now - start
-        mins = int(duration.total_seconds() // 60)
+        total_secs = int((now - start).total_seconds())
 
         supabase.table("staff_shifts").update({
             "end_time": now.isoformat(),
@@ -33,7 +39,8 @@ class Shifts(commands.Cog):
             if log_ch:
                 embed = discord.Embed(title="⏱️ Staff Shift Ended", color=discord.Color.orange())
                 embed.add_field(name="Staff Member", value=f"<@{shift_row['discord_id']}>", inline=True)
-                embed.add_field(name="Duration", value=f"{mins} minutes", inline=True)
+                embed.add_field(name="Duration", value=format_duration(total_secs), inline=True)
+                embed.add_field(name="Started", value=f"<t:{int(start.timestamp())}:t>", inline=True)
                 embed.add_field(name="End Reason", value=reason, inline=False)
                 await log_ch.send(embed=embed)
 
@@ -43,11 +50,16 @@ class Shifts(commands.Cog):
         if active.data:
             return await interaction.response.send_message("❌ You already have an active shift running!", ephemeral=True)
 
+        now = datetime.now(timezone.utc)
         supabase.table("staff_shifts").insert({
             "guild_id": interaction.guild_id,
-            "discord_id": interaction.user.id
+            "discord_id": interaction.user.id,
+            "start_time": now.isoformat()
         }).execute()
-        await interaction.response.send_message("✅ **Shift Started!** Your shift will automatically end if you leave the in-game server.", ephemeral=True)
+        await interaction.response.send_message(
+            f"✅ **Shift Started** at <t:{int(now.timestamp())}:t> (<t:{int(now.timestamp())}:R>)!\nYour shift will automatically end if you leave the in-game server.",
+            ephemeral=True
+        )
 
     @app_commands.command(name="shift_end", description="Clock out of your staff shift")
     async def shift_end(self, interaction: discord.Interaction):
@@ -55,8 +67,55 @@ class Shifts(commands.Cog):
         if not active.data:
             return await interaction.response.send_message("❌ You do not have an active shift.", ephemeral=True)
 
+        start = datetime.fromisoformat(active.data[0]["start_time"].replace("Z", "+00:00"))
+        secs = int((datetime.now(timezone.utc) - start).total_seconds())
         await self.end_user_shift(active.data[0], "Manual clock-out")
-        await interaction.response.send_message("✅ **Shift Ended** and logged!", ephemeral=True)
+        await interaction.response.send_message(f"✅ **Shift Ended!** Total time logged: **{format_duration(secs)}**.", ephemeral=True)
+
+    @app_commands.command(name="shift_status", description="Check your active shift timer and total logged time")
+    async def shift_status(self, interaction: discord.Interaction, member: discord.Member = None):
+        target = member or interaction.user
+        res = supabase.table("staff_shifts").select("*").eq("guild_id", interaction.guild_id).eq("discord_id", target.id).execute()
+        
+        total_secs = 0
+        active_start = None
+        now = datetime.now(timezone.utc)
+
+        for row in res.data:
+            start = datetime.fromisoformat(row["start_time"].replace("Z", "+00:00"))
+            if row["is_active"]:
+                active_start = start
+                total_secs += int((now - start).total_seconds())
+            elif row.get("end_time"):
+                end = datetime.fromisoformat(row["end_time"].replace("Z", "+00:00"))
+                total_secs += int((end - start).total_seconds())
+
+        embed = discord.Embed(title=f"⏱️ Shift Stats — {target.display_name}", color=discord.Color.blurple())
+        if active_start:
+            embed.add_field(name="Current Status", value=f"🟢 **On Duty** (Started <t:{int(active_start.timestamp())}:R>)", inline=False)
+        else:
+            embed.add_field(name="Current Status", value="🔴 **Off Duty**", inline=False)
+        embed.add_field(name="Total Shift Time", value=f"**{format_duration(total_secs)}** ({len(res.data)} shifts)", inline=False)
+        await interaction.response.send_message(embed=embed)
+
+    @app_commands.command(name="shift_leaderboard", description="View top staff members by total shift time")
+    async def shift_leaderboard(self, interaction: discord.Interaction):
+        res = supabase.table("staff_shifts").select("*").eq("guild_id", interaction.guild_id).execute()
+        totals = {}
+        now = datetime.now(timezone.utc)
+
+        for row in res.data:
+            start = datetime.fromisoformat(row["start_time"].replace("Z", "+00:00"))
+            end = now if row["is_active"] else datetime.fromisoformat(row["end_time"].replace("Z", "+00:00"))
+            totals[row["discord_id"]] = totals.get(row["discord_id"], 0) + int((end - start).total_seconds())
+
+        sorted_staff = sorted(totals.items(), key=lambda x: x[1], reverse=True)[:10]
+        if not sorted_staff:
+            return await interaction.response.send_message("No shifts logged in this server yet.", ephemeral=True)
+
+        lines = [f"**{i+1}.** <@{uid}> — **{format_duration(secs)}**" for i, (uid, secs) in enumerate(sorted_staff)]
+        embed = discord.Embed(title="🏆 Staff Shift Leaderboard", description="\n".join(lines), color=discord.Color.gold())
+        await interaction.response.send_message(embed=embed)
 
     @tasks.loop(seconds=60)
     async def auto_end_check(self):
