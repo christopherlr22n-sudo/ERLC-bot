@@ -196,54 +196,64 @@ class Shifts(commands.Cog):
             return await interaction.response.send_message(f"❌ {target.mention} does not have an active shift.", ephemeral=True)
 
         reason = "Manual `/shift_end`" if target.id == interaction.user.id else f"Force-ended by {interaction.user.display_name}"
-Use code with caution.
-summary_embed = await self.end_user_shift(shift, reason)
-await interaction.response.send_message(embed=summary_embed)
-@app_commands.command(name="shift_leaderboard", description="View top staff members by active shift time")
-async def shift_leaderboard(self, interaction: discord.Interaction):
-res = supabase.table("staff_shifts").select("*").eq("guild_id", interaction.guild_id).execute()
-totals = {}
-now = datetime.now(timezone.utc)
-for row in res.data:
-start = datetime.fromisoformat(row["start_time"].replace("Z", "+00:00"))
-end = now if row["is_active"] else datetime.fromisoformat(row["end_time"].replace("Z", "+00:00"))
-b_secs = row.get("total_break_seconds") or 0
-active = max(0, int((end - start).total_seconds()) - b_secs)
-totals[row["discord_id"]] = totals.get(row["discord_id"], 0) + active
-sorted_staff = sorted(totals.items(), key=lambda x: x[1], reverse=True)[:10]
-if not sorted_staff:
-return await interaction.response.send_message("No shifts logged in this server yet.", ephemeral=True)
-lines = [f"{i+1}. <@{uid}> — {format_duration(secs)}" for i, (uid, secs) in enumerate(sorted_staff)]
-embed = discord.Embed(title="🏆 Staff Shift Leaderboard", description="\n".join(lines), color=discord.Color.gold())
-await interaction.response.send_message(embed=embed)
-@tasks.loop(seconds=60)
-async def auto_end_check(self):
-active_shifts = supabase.table("staff_shifts").select("*").eq("is_active", True).execute()
-if not active_shifts.data:
-return
-guilds = {}
-for s in active_shifts.data:
-guilds.setdefault(s["guild_id"], []).append(s)
-async with aiohttp.ClientSession() as session:
-for guild_id, shifts in guilds.items():
-cfg = get_guild_config(guild_id)
-api_key = cfg.get("erlc_api_key")
-if not api_key:
-continue
-headers = {"Server-Key": api_key}
-async with session.get(f"{ERLC_BASE}/server/players", headers=headers) as resp:
-if resp.status != 200:
-continue
-players = await resp.json()
-online_roblox_ids = {int(p["Player"].split(":")[1]) for p in players if ":" in p.get("Player", "")}
-for shift in shifts:
-ver = supabase.table("verified_users").select("roblox_id").eq("discord_id", shift["discord_id"]).execute()
-if ver.data:
-r_id = ver.data[0]["roblox_id"]
-if r_id not in online_roblox_ids:
-await self.end_user_shift(shift, "Auto-ended (Left in-game ER:LC server)")
-@auto_end_check.before_loop
-async def before_check(self):
-await self.bot.wait_until_ready()
+              summary_embed = await self.end_user_shift(shift, reason)
+        await interaction.response.send_message(embed=summary_embed)
+
+    @app_commands.command(name="shift_leaderboard", description="View top staff members by active shift time")
+    async def shift_leaderboard(self, interaction: discord.Interaction):
+        res = supabase.table("staff_shifts").select("*").eq("guild_id", interaction.guild_id).execute()
+        totals = {}
+        now = datetime.now(timezone.utc)
+
+        for row in res.data:
+            start = datetime.fromisoformat(row["start_time"].replace("Z", "+00:00"))
+            end = now if row["is_active"] else datetime.fromisoformat(row["end_time"].replace("Z", "+00:00"))
+            b_secs = row.get("total_break_seconds") or 0
+            active = max(0, int((end - start).total_seconds()) - b_secs)
+            totals[row["discord_id"]] = totals.get(row["discord_id"], 0) + active
+
+        sorted_staff = sorted(totals.items(), key=lambda x: x[1], reverse=True)[:10]
+        if not sorted_staff:
+            return await interaction.response.send_message("No shifts logged in this server yet.", ephemeral=True)
+
+        lines = [f"**{i+1}.** <@{uid}> — **{format_duration(secs)}**" for i, (uid, secs) in enumerate(sorted_staff)]
+        embed = discord.Embed(title="🏆 Staff Shift Leaderboard", description="\n".join(lines), color=discord.Color.gold())
+        await interaction.response.send_message(embed=embed)
+
+    @tasks.loop(seconds=60)
+    async def auto_end_check(self):
+        active_shifts = supabase.table("staff_shifts").select("*").eq("is_active", True).execute()
+        if not active_shifts.data:
+            return
+
+        guilds = {}
+        for s in active_shifts.data:
+            guilds.setdefault(s["guild_id"], []).append(s)
+
+        async with aiohttp.ClientSession() as session:
+            for guild_id, shifts in guilds.items():
+                cfg = get_guild_config(guild_id)
+                api_key = cfg.get("erlc_api_key")
+                if not api_key:
+                    continue
+
+                headers = {"Server-Key": api_key}
+                async with session.get(f"{ERLC_BASE}/server/players", headers=headers) as resp:
+                    if resp.status != 200:
+                        continue
+                    players = await resp.json()
+                    online_roblox_ids = {int(p["Player"].split(":")[1]) for p in players if ":" in p.get("Player", "")}
+
+                    for shift in shifts:
+                        ver = supabase.table("verified_users").select("roblox_id").eq("discord_id", shift["discord_id"]).execute()
+                        if ver.data:
+                            r_id = ver.data[0]["roblox_id"]
+                            if r_id not in online_roblox_ids:
+                                await self.end_user_shift(shift, "Auto-ended (Left in-game ER:LC server)")
+
+    @auto_end_check.before_loop
+    async def before_check(self):
+        await self.bot.wait_until_ready()
+
 async def setup(bot: commands.Bot):
     await bot.add_cog(Shifts(bot))
