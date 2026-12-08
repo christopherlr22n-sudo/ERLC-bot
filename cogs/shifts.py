@@ -52,7 +52,7 @@ def build_shift_embed(user: discord.abc.User, shift: dict | None) -> discord.Emb
     embed.add_field(name="Active Shift Time", value=f"**{format_duration(active_secs)}**", inline=True)
     embed.add_field(name="Break Time", value=break_display, inline=True)
     embed.add_field(name="Clocked In At", value=f"<t:{int(start.timestamp())}:t>", inline=True)
-    embed.set_footer(text="Auto-ends if you leave the ER:LC game server • Refreshing live")
+    embed.set_footer(text="Auto-ends if you leave the ER:LC game server")
     return embed
 
 class ShiftControlView(discord.ui.View):
@@ -65,13 +65,10 @@ class ShiftControlView(discord.ui.View):
         is_active = shift is not None
         on_break = shift.get("on_break", False) if shift else False
 
-        # Start is disabled while on duty or on break; re-enables only after End
         self.start_btn.disabled = is_active
-        # Break is enabled only while active; toggles label between Break / Resume
         self.break_btn.disabled = not is_active
         self.break_btn.label = "Resume" if on_break else "Break"
         self.break_btn.style = discord.ButtonStyle.blurple if on_break else discord.ButtonStyle.secondary
-        # End is enabled whenever a shift is active
         self.end_btn.disabled = not is_active
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
@@ -108,13 +105,11 @@ class ShiftControlView(discord.ui.View):
 
         now = datetime.now(timezone.utc)
         if not shift.get("on_break"):
-            # Go on break
             res = supabase.table("staff_shifts").update({
                 "on_break": True,
                 "break_start": now.isoformat()
             }).eq("id", shift["id"]).execute()
         else:
-            # Resume from break & add elapsed break seconds
             b_start = datetime.fromisoformat(shift["break_start"].replace("Z", "+00:00"))
             added_break = int((now - b_start).total_seconds())
             new_total_break = (shift.get("total_break_seconds") or 0) + added_break
@@ -190,16 +185,17 @@ class Shifts(commands.Cog):
     async def shift_end(self, interaction: discord.Interaction, member: discord.Member = None):
         target = member or interaction.user
 
-        # If ending someone else's shift, check rank hierarchy or Manage Guild permission
         if target.id != interaction.user.id:
             is_admin = interaction.user.guild_permissions.manage_guild or interaction.user.guild_permissions.administrator
             higher_role = interaction.user.top_role > target.top_role
             if not (is_admin or higher_role):
-return await interaction.response.send_message("❌ You must be a higher rank than that user (or have Manage Server) to end their shift.", ephemeral=True)
-shift = get_active_shift(interaction.guild_id, target.id)
-if not shift:
-return await interaction.response.send_message(f"❌ {target.mention} does not have an active shift.", ephemeral=True)
-reason = "Manual /shift_end" if target.id == interaction.user.id else f"Force-ended by {interaction.user.display_name}"
+                return await interaction.response.send_message("❌ You must be a higher rank than that user (or have Manage Server) to end their shift.", ephemeral=True)
+
+        shift = get_active_shift(interaction.guild_id, target.id)
+        if not shift:
+            return await interaction.response.send_message(f"❌ {target.mention} does not have an active shift.", ephemeral=True)
+
+        reason = "Manual `/shift_end`" if target.id == interaction.user.id else f"Force-ended by {interaction.user.display_name}"
 summary_embed = await self.end_user_shift(shift, reason)
 await interaction.response.send_message(embed=summary_embed)
 @app_commands.command(name="shift_leaderboard", description="View top staff members by active shift time")
