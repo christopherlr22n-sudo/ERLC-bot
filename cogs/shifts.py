@@ -246,4 +246,4 @@ await self.end_user_shift(shift, "Auto-ended (Left in-game ER:LC server)")
 async def before_check(self):
 await self.bot.wait_until_ready()
 async def setup(bot: commands.Bot):
-await bot.add_cog(Shifts(bot))
+    await bot.add_cog(Shifts(bot))
