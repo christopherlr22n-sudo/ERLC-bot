@@ -1,53 +1,76 @@
 import aiohttp, discord
 from discord import app_commands
 from discord.ext import commands, tasks
-from utils.db import supabase, get_guild_config, get_embed_color, has_allowed_role
+from utils.db import supabase, get_guild_config, get_embed_color, can_run_command, send_command_output
 
 ERLC_API = "https://" + "api.policeroleplay.community" + "/v1"
+
+class VoteView(discord.ui.View):
+    def __init__(self, goal: int, host_name: str):
+        super().__init__(timeout=3600)
+        self.goal, self.host_name, self.voters = goal, host_name, set()
+
+    @discord.ui.button(label="Vote for SSU (0)", style=discord.ButtonStyle.green, emoji="✅")
+    async def vote_btn(self, itx: discord.Interaction, button: discord.ui.Button):
+        if itx.user.id in self.voters: self.voters.remove(itx.user.id)
+        else: self.voters.add(itx.user.id)
+        button.label = f"Vote for SSU ({len(self.voters)}/{self.goal})"
+        if len(self.voters) >= self.goal:
+            button.disabled = True
+            await itx.response.edit_message(content=f"🎉 **Vote Goal Reached ({len(self.voters)}/{self.goal})!** Staff can now run `/ssu`!", view=self)
+        else:
+            await itx.response.edit_message(view=self)
 
 class SSU(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
-        self.update_player_counts.start()
+        self.update_loop.start()
 
-    async def send_erlc_cmd(self, api_key: str, cmd: str) -> bool:
-        if not api_key: return False
-        async with aiohttp.ClientSession() as s:
-            async with s.post(ERLC_API + "/server/command", json={"command": cmd}, headers={"Server-Key": api_key}) as r:
-                return r.status == 200
+    def fmt_vars(self, txt: str, itx: discord.Interaction) -> str:
+        return (txt or "").replace("{host}", itx.user.mention).replace("{server}", itx.guild.name)
 
     @app_commands.command(name="ssu", description="Start the ER:LC server session")
     async def ssu(self, itx: discord.Interaction):
         cfg = get_guild_config(itx.guild_id)
-        if not has_allowed_role(itx.user, cfg.get("ssu_roles") or []):
-            return await itx.response.send_message("❌ Your rank is not authorized on the website to run `/ssu`.", ephemeral=True)
+        ok, err = can_run_command(itx.user, cfg, "ssu")
+        if not ok: return await itx.response.send_message(err, ephemeral=True)
         await itx.response.defer(ephemeral=True)
         ch = itx.guild.get_channel(cfg.get("ssu_channel_id") or 0) or itx.channel
         ping = f"<@&{cfg['ssu_role_id']}>" if cfg.get("ssu_role_id") else "@here"
-        msg = cfg.get("ssu_message") or "Our ER:LC server is now **ONLINE**! Join up now."
-        emb = discord.Embed(title="🟢 Server Startup (SSU)", description=msg, color=discord.Color.green())
-        emb.set_footer(text=f"Hosted by {itx.user.display_name}")
+        emb = discord.Embed(title=cfg.get("ssu_title") or "🟢 Server Startup (SSU)", description=self.fmt_vars(cfg.get("ssu_message") or "Server is now ONLINE!", itx), color=discord.Color.green())
+        if cfg.get("ssu_footer"): emb.set_footer(text=cfg["ssu_footer"])
+        if cfg.get("ssu_banner_url"): emb.set_image(url=cfg["ssu_banner_url"])
         await ch.send(content=ping, embed=emb)
-        await self.send_erlc_cmd(cfg.get("erlc_api_key"), ":h SERVER STARTUP! Staff are active in-game.")
         await itx.followup.send("✅ SSU posted!", ephemeral=True)
 
     @app_commands.command(name="ssd", description="Shut down the ER:LC server session")
     async def ssd(self, itx: discord.Interaction):
         cfg = get_guild_config(itx.guild_id)
-        if not has_allowed_role(itx.user, cfg.get("ssu_roles") or []):
-            return await itx.response.send_message("❌ Your rank is not authorized on the website to run `/ssd`.", ephemeral=True)
+        ok, err = can_run_command(itx.user, cfg, "ssd")
+        if not ok: return await itx.response.send_message(err, ephemeral=True)
         await itx.response.defer(ephemeral=True)
         ch = itx.guild.get_channel(cfg.get("ssu_channel_id") or 0) or itx.channel
-        msg = cfg.get("ssd_message") or "Our ER:LC server is now **SHUTTING DOWN**. Thanks for playing!"
-        emb = discord.Embed(title="🔴 Server Shutdown (SSD)", description=msg, color=get_embed_color(cfg, discord.Color.red()))
-        emb.set_footer(text=f"Ended by {itx.user.display_name}")
+        emb = discord.Embed(title=cfg.get("ssd_title") or "🔴 Server Shutdown (SSD)", description=self.fmt_vars(cfg.get("ssd_message") or "Server is now SHUTTING DOWN.", itx), color=get_embed_color(cfg))
+        if cfg.get("ssd_footer"): emb.set_footer(text=cfg["ssd_footer"])
+        if cfg.get("ssd_banner_url"): emb.set_image(url=cfg["ssd_banner_url"])
         await ch.send(embed=emb)
-        await self.send_erlc_cmd(cfg.get("erlc_api_key"), ":h SERVER SHUTDOWN! Thanks for playing.")
         await itx.followup.send("✅ SSD posted!", ephemeral=True)
 
+    @app_commands.command(name="sessionvote", description="Start a server startup vote")
+    async def sessionvote(self, itx: discord.Interaction):
+        cfg = get_guild_config(itx.guild_id)
+        ok, err = can_run_command(itx.user, cfg, "sessionvote")
+        if not ok: return await itx.response.send_message(err, ephemeral=True)
+        await itx.response.defer()
+        goal = int(cfg.get("ssu_vote_goal") or 8)
+        emb = discord.Embed(title="🗳️ Session Startup Vote", description=f"{itx.user.mention} is hosting a session vote! We need **{goal} votes** to start up.", color=get_embed_color(cfg))
+        await itx.followup.send(embed=emb, view=VoteView(goal, itx.user.display_name))
+
     @tasks.loop(seconds=60)
-    async def update_player_counts(self):
-        cfgs = supabase.table("guild_configs").select("guild_id, erlc_api_key, live_count_channel_id").execute().data
+    async def update_loop(self):
+        cfgs = supabase.table("guild_configs").select("*").execute().data
+        if cfgs and cfgs[0].get("bot_status_text"):
+            await self.bot.change_presence(activity=discord.Game(name=cfgs[0]["bot_status_text"]))
         async with aiohttp.ClientSession() as s:
             for c in cfgs:
                 if not c.get("erlc_api_key") or not c.get("live_count_channel_id"): continue
@@ -59,8 +82,8 @@ class SSU(commands.Cog):
                             try: await ch.edit(name=f"🟢 Players: {d.get('CurrentPlayers', 0)}/{d.get('MaxPlayers', 40)}")
                             except: pass
 
-    @update_player_counts.before_loop
-    async def before_counts(self):
+    @update_loop.before_loop
+    async def before_loop(self):
         await self.bot.wait_until_ready()
 
 async def setup(bot: commands.Bot):
